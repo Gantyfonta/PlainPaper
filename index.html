@@ -63,13 +63,22 @@ button:focus-visible,select:focus-visible,input:focus-visible,label:focus-within
 .saved.warn{color:#e5484d}
 .pg{color:var(--muted);font-variant-numeric:tabular-nums;padding:0 6px;white-space:nowrap}
 .txt[disabled]{opacity:.35;cursor:default;background:none}
-.menu{position:absolute;top:62px;right:16px;z-index:5;display:flex;flex-direction:column;gap:2px;padding:6px;min-width:210px}
+.menu{position:absolute;top:62px;right:16px;z-index:5;display:flex;flex-direction:column;gap:2px;padding:6px;min-width:230px;max-height:calc(100% - 90px);overflow-y:auto}
 .menu[hidden]{display:none}
 .menu .lbl{padding:6px 10px 4px}
 .menu button{border:0;background:none;text-align:left;padding:9px 10px;border-radius:8px;display:block}
 .menu button:hover{background:var(--hover)}
 .menu button b{display:block;font-weight:600}
 .menu button small{display:block;color:var(--muted);font-size:12px;font-weight:400;margin-top:2px}
+.menu .lbl:not(:first-child){margin-top:6px;border-top:1px solid var(--line);padding-top:10px}
+.scrim{position:absolute;inset:0;z-index:20;background:rgba(10,12,16,.45);display:grid;place-items:center;padding:16px}
+[hidden]{display:none!important}
+.dlg{padding:20px;max-width:440px;width:100%}
+.dlg h2{margin:0 0 8px;font-size:16px;font-weight:600}
+.dlg p{margin:0 0 16px;color:var(--muted);line-height:1.5;font-weight:400;-webkit-user-select:text;user-select:text}
+.acts{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end}
+.btn{white-space:nowrap}
+.btn.primary{background:var(--accent);color:var(--accent-ink);border-color:transparent}
 
 .dock{position:absolute;bottom:14px;left:0;right:0;display:flex;flex-direction:column;align-items:center;gap:10px;pointer-events:none;
   padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
@@ -138,6 +147,21 @@ input[type=text]{width:170px;max-width:100%}
   <button type="button" data-exp="png"><b>Image</b><small>One large PNG</small></button>
   <button type="button" data-exp="pdf"><b>PDF</b><small>Letter pages, or one page sized to your content</small></button>
   <button type="button" data-exp="docx"><b>Word</b><small>.docx with each page as an image</small></button>
+  <span class="lbl">Move to another computer</span>
+  <button type="button" data-bk="save"><b>Save backup</b><small>All notes and fonts in one .json file</small></button>
+  <button type="button" data-bk="load"><b>Import backup…</b><small>Open a backup made on another computer</small></button>
+</div>
+<input type="file" id="bkfile" accept=".json,application/json" hidden>
+<div class="scrim" id="impdlg" hidden>
+  <div class="dlg chrome" role="dialog" aria-modal="true" aria-labelledby="impt">
+    <h2 id="impt">Import backup</h2>
+    <p id="impmsg"></p>
+    <div class="acts">
+      <button type="button" class="btn" id="impcancel">Cancel</button>
+      <button type="button" class="btn" id="impreplace">Replace my notes</button>
+      <button type="button" class="btn primary" id="impadd">Add to my notes</button>
+    </div>
+  </div>
 </div>
 
 <div class="toast chrome" id="toast" hidden></div>
@@ -689,7 +713,8 @@ stage.addEventListener('wheel',function(e){
 /* ---------- keyboard ---------- */
 window.addEventListener('keydown',function(e){
   var tg=e.target,typing=tg.isContentEditable||/^(INPUT|SELECT|TEXTAREA)$/.test(tg.tagName);
-  if(e.key==='Escape'){closeMenu();if(editing)stopEdit();else{sel.clear();updatePanel();req()}return}
+  if(e.key==='Escape'){if(!$('#impdlg').hidden){closeImport();return}closeMenu();if(editing)stopEdit();else{sel.clear();updatePanel();req()}return}
+  if(!$('#impdlg').hidden)return;
   var mod=e.ctrlKey||e.metaKey,k=e.key.toLowerCase();
   /* Undo and redo: Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z, Ctrl/Cmd+Y. Text fields keep their own undo. */
   if(mod&&!e.altKey&&!nativeUndo(tg)&&(k==='z'||k==='y')){e.preventDefault();stepHist(k==='y'||e.shiftKey?1:-1);return}
@@ -836,7 +861,7 @@ function buildUI(){
   $('#zval').addEventListener('click',function(){var v=view();zoomAt(W/2,H/2,(S.mode==='sheet'?Math.min(1,(W-32)/PW):1)/v.s)});
   $('#addpage').addEventListener('click',addPage);
   $('#rmpage').addEventListener('click',removePage);
-  wireExport();
+  wireExport();wireBackup();
   /* keep the text box focused when pressing buttons in the panel */
   dock.addEventListener('pointerdown',function(e){if(e.target.closest('button,label.sw,.btn'))e.preventDefault()});
 }
@@ -1023,9 +1048,7 @@ function docName(){
 function setBusy(b){var e=$('#exportbtn');e.disabled=b;e.textContent=b?'Exporting…':'Export'}
 async function doExport(fmt){
   if(exporting)return;
-  var dl=null;
-  try{dl=window.claude&&window.claude.use?await window.claude.use('downloads'):null}catch(e){}
-  if(!dl){toast('Export works when this page is open in claude.ai.');return}
+  var dl=await getSaver();
   var b=exportBounds();
   if(!b){toast('Nothing to export yet.');return}
   stopEdit();exporting=true;setBusy(true);
@@ -1084,11 +1107,145 @@ function wireExport(){
   document.addEventListener('pointerdown',function(e){if(!m.hidden&&!m.contains(e.target)&&e.target!==btn)closeMenu()});
 }
 
+/* ---------- saving files: claude.ai save prompt, or a plain browser download elsewhere ---------- */
+function browserSave(req){
+  return new Promise(function(res,rej){
+    try{
+      var b=req.data instanceof Blob?req.data:new Blob([req.data]);
+      var u=URL.createObjectURL(b),a=document.createElement('a');
+      a.href=u;a.download=req.filename;a.rel='noopener';a.style.display='none';
+      document.body.appendChild(a);a.click();a.remove();
+      setTimeout(function(){URL.revokeObjectURL(u)},10000);
+      res({status:'saved'});
+    }catch(e){rej({code:'unavailable'})}
+  });
+}
+var saverP=null;
+function getSaver(){
+  if(!saverP)saverP=(async function(){
+    try{var dl=window.claude&&window.claude.use?await window.claude.use('downloads'):null;if(dl)return dl}catch(e){}
+    return{save:browserSave};
+  })();
+  return saverP;
+}
+
+/* ---------- backup and import ---------- */
+function buildBackup(){
+  var strip=function(d){return{items:d.items,pages:d.pages}};
+  return JSON.stringify({app:'plain-paper',version:1,saved:new Date().toISOString(),mode:S.mode,
+    docs:{infinite:strip(docs.infinite),sheet:strip(docs.sheet)},fonts:customFonts});
+}
+async function saveBackup(){
+  stopEdit();
+  var sv=await getSaver();
+  try{
+    var r=await sv.save({filename:'plain-paper-backup-'+docName().replace('plain-paper-','')+'.json',data:new Blob([buildBackup()],{type:'application/json'})});
+    if(r&&r.status==='saved')toast('Backup saved. Use Import backup on the other computer.');
+  }catch(err){
+    if(err&&err.code==='declined')return;
+    toast(err&&err.code==='host_unavailable'?'This app cannot save files. Open the page in a browser to save a backup.':'Backup failed. Try again.');
+  }
+}
+var pendingImport=null;
+function cleanItem(i){
+  if(!i||typeof i!=='object')return null;
+  var num=function(v,d){return typeof v==='number'&&isFinite(v)?v:d};
+  var c=(typeof i.c==='string'&&(i.c==='auto'||/^#[0-9a-f]{3,8}$/i.test(i.c)))?i.c:'auto';
+  if(i.t==='s'&&Array.isArray(i.p)){
+    var p=[];
+    for(var k=0;k<i.p.length&&k<200000;k++){var q=i.p[k];if(Array.isArray(q)&&typeof q[0]==='number'&&typeof q[1]==='number'&&isFinite(q[0])&&isFinite(q[1]))p.push([q[0],q[1]])}
+    if(!p.length)return null;
+    return{id:uid(),t:'s',p:p,c:c,w:clamp(num(i.w,3),.5,200)};
+  }
+  if(i.t==='x'&&typeof i.s==='string'){
+    var f=allFonts().some(function(x){return x.id===i.f})?i.f:'inter';
+    return{id:uid(),t:'x',x:num(i.x,0),y:num(i.y,0),w:clamp(num(i.w,200),40,20000),mh:clamp(num(i.mh,0),0,20000),h:0,s:i.s.slice(0,200000),f:f,z:clamp(num(i.z,18),4,800),c:c};
+  }
+  return null;
+}
+function importFonts(list){
+  if(!Array.isArray(list))return;
+  list.slice(0,50).forEach(function(f){
+    try{
+      if(!f||typeof f.id!=='string'||typeof f.name!=='string')return;
+      if(allFonts().some(function(x){return x.id===f.id}))return;
+      var name=f.name.replace(/["'\\]/g,'').slice(0,80);if(!name)return;
+      var nf={id:f.id.slice(0,120),name:name,stack:"'"+name+"',sans-serif"};
+      if(typeof f.b64==='string'&&f.b64.length<40e6){nf.b64=f.b64;registerFont(nf,b64ToBuf(nf.b64)).then(resig).catch(function(){})}
+      customFonts.push(nf);
+    }catch(e){}
+  });
+  saveFonts();buildFontSelect();
+}
+function shiftItem(it,dx,dy){
+  if(it.t==='s')it.p.forEach(function(q){q[0]+=dx;q[1]+=dy});else{it.x+=dx;it.y+=dy}
+}
+function openImport(data){
+  pendingImport=data;
+  var cnt=function(d){return d&&Array.isArray(d.items)?d.items.length:0};
+  var a=data.docs.infinite,s=data.docs.sheet,dt=new Date(data.saved),when=isNaN(dt)?'':' from '+dt.toLocaleDateString();
+  $('#impmsg').textContent='This backup'+when+' has '+cnt(a)+' item'+(cnt(a)===1?'':'s')+' on infinite paper and '+cnt(s)+' item'+(cnt(s)===1?'':'s')+' across '+Math.max(1,(s&&s.pages)|0)+' sheet page'+(((s&&s.pages)|0)>1?'s':'')+'. Add places it next to your current notes. Replace swaps your current notes for the backup and cannot be undone.';
+  $('#impdlg').hidden=false;$('#impadd').focus();
+}
+function closeImport(){pendingImport=null;$('#impdlg').hidden=true}
+async function readBackup(file){
+  if(file.size>80*1024*1024){toast('That file is too large to be a Plain Paper backup.');return}
+  var data;
+  try{data=JSON.parse(await file.text())}catch(e){toast('That file is not a Plain Paper backup.');return}
+  if(!data||data.app!=='plain-paper'||!data.docs||typeof data.docs!=='object'){toast('That file is not a Plain Paper backup.');return}
+  data.docs.infinite=data.docs.infinite||{};data.docs.sheet=data.docs.sheet||{};
+  openImport(data);
+}
+function applyImport(kind){
+  var data=pendingImport;closeImport();if(!data)return;
+  stopEdit();importFonts(data.fonts);
+  var added=0;
+  ['infinite','sheet'].forEach(function(m){
+    var src=data.docs[m]||{},its=(Array.isArray(src.items)?src.items:[]).slice(0,100000).map(cleanItem).filter(Boolean);
+    var pages=clamp((src.pages|0)||1,1,200),d=docs[m];
+    if(kind==='replace'){
+      d=docs[m]={items:its,view:null,pages:pages,h:null};d.view=initView(m);added+=its.length;
+    }else if(its.length||(m==='sheet'&&pages>1)){
+      if(m==='infinite'){
+        var dx=0;
+        if(d.items.length){
+          var curMax=-1e9,impMin=1e9;
+          d.items.forEach(function(it){curMax=Math.max(curMax,bbox(it)[2])});
+          its.forEach(function(it){impMin=Math.min(impMin,bbox(it)[0])});
+          if(its.length)dx=curMax+120-impMin;
+        }
+        its.forEach(function(it){shiftItem(it,dx,0)});
+      }else{
+        var dy=d.items.length||d.pages>1?d.pages*PH:0,room=200-(dy?d.pages:0);
+        pages=Math.min(pages,room);
+        its=its.filter(function(it){return bbox(it)[1]<pages*PH});
+        its.forEach(function(it){shiftItem(it,0,dy)});
+        d.pages=dy?d.pages+pages:Math.max(d.pages,pages);
+      }
+      d.items=d.items.concat(its);added+=its.length;
+    }
+    d.h={st:[JSON.stringify({i:d.items,p:d.pages})],i:0};
+  });
+  sel.clear();applyMode();syncText();applyView();updatePageUI();updatePanel();updateUndo();req();saveNow();
+  toast(kind==='replace'?'Backup imported':'Added '+added+' item'+(added===1?'':'s')+' from the backup');
+}
+function wireBackup(){
+  $$('[data-bk]').forEach(function(b){b.addEventListener('click',function(){
+    closeMenu();
+    if(b.dataset.bk==='save')saveBackup();else $('#bkfile').click();
+  })});
+  $('#bkfile').addEventListener('change',function(e){var f=e.target.files[0];e.target.value='';if(f)readBackup(f)});
+  $('#impcancel').addEventListener('click',closeImport);
+  $('#impadd').addEventListener('click',function(){applyImport('add')});
+  $('#impreplace').addEventListener('click',function(){applyImport('replace')});
+  $('#impdlg').addEventListener('pointerdown',function(e){if(e.target===e.currentTarget)closeImport()});
+}
+
 /* ---------- boot ---------- */
 readTheme();
 loadStored().then(function(r){applyLoaded(r[0],r[1]);start()});
 function start(){
-ready=true;buildUI();
+ready=true;buildUI();getSaver();
 $$('[data-mode]').forEach(function(b){b.setAttribute('aria-pressed',String(b.dataset.mode===S.mode))});
 $('#addpage').hidden=S.mode!=='sheet';
 stage.dataset.tool=S.tool;
