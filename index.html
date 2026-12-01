@@ -213,7 +213,8 @@ input[type=text]{width:170px;max-width:100%}
     <div class="acts">
       <button type="button" class="btn" id="impcancel">Cancel</button>
       <button type="button" class="btn" id="impreplace">Replace my notes</button>
-      <button type="button" class="btn primary" id="impadd">Add to my notes</button>
+      <button type="button" class="btn" id="impnew">Import as new notebook</button>
+      <button type="button" class="btn primary" id="impadd">Add to this notebook</button>
     </div>
   </div>
 </div>
@@ -1622,7 +1623,7 @@ function openImport(data){
   var nb=data.books.length,total=0;
   data.books.forEach(function(b){['infinite','sheet'].forEach(function(m){var d=b.docs&&b.docs[m];if(d&&Array.isArray(d.items))total+=d.items.length})});
   var dt=new Date(data.saved),when=isNaN(dt)?'':' from '+dt.toLocaleDateString();
-  $('#impmsg').textContent='This backup'+when+' has '+nb+' notebook'+(nb===1?'':'s')+' with '+total+' item'+(total===1?'':'s')+' in all. Add keeps your notes and puts the backup alongside them as '+(nb===1?'a new notebook':'new notebooks')+'. Replace swaps all your current notebooks for the backup and cannot be undone.';
+  $('#impmsg').textContent='This backup'+when+' has '+nb+' notebook'+(nb===1?'':'s')+' with '+total+' item'+(total===1?'':'s')+' in all. Add to this notebook places everything next to what is in "'+curBook.name+'". Import as new notebook keeps your notes untouched and adds the backup as '+(nb===1?'a notebook':'notebooks')+'. Replace swaps all your current notebooks for the backup and cannot be undone.';
   $('#impdlg').hidden=false;$('#impadd').focus();
 }
 function closeImport(){pendingImport=null;$('#impdlg').hidden=true}
@@ -1669,6 +1670,35 @@ function applyImport(kind){
     nb.push(bk);
   });
   if(!nb.length)return;
+  if(kind==='add'){
+    /* merge every notebook in the backup into the one that is open */
+    var cnt=0;
+    ['infinite','sheet'].forEach(function(m){
+      var d=docs[m],its=[],pages=1;
+      nb.forEach(function(b){var s2=b.docs[m];its=its.concat(s2.items);pages=Math.max(pages,s2.pages)});
+      if(!its.length&&!(m==='sheet'&&pages>1))return;
+      if(m==='infinite'){
+        var dx=0;
+        if(d.items.length&&its.length){
+          var curMax=-1e9,impMin=1e9;
+          d.items.forEach(function(it){curMax=Math.max(curMax,bbox(it)[2])});
+          its.forEach(function(it){impMin=Math.min(impMin,bbox(it)[0])});
+          dx=curMax+120-impMin;
+        }
+        its.forEach(function(it){shiftItem(it,dx,0)});
+      }else{
+        var dy=d.items.length||d.pages>1?d.pages*PH:0;
+        pages=Math.min(pages,200-(dy?d.pages:0));
+        its=its.filter(function(it){return bbox(it)[1]<pages*PH});
+        its.forEach(function(it){shiftItem(it,0,dy)});
+        d.pages=dy?d.pages+pages:Math.max(d.pages,pages);
+      }
+      d.items=d.items.concat(its);cnt+=its.length;
+      initHist(d);
+    });
+    sel.clear();applyMode();syncText();applyView();updatePageUI();updatePanel();updateUndo();renderBooks();req();saveNow();
+    toast('Added '+cnt+' item'+(cnt===1?'':'s')+' to '+curBook.name);return;
+  }
   if(kind==='replace')books=[];
   else nb=nb.slice(0,Math.max(0,200-books.length));
   nb.forEach(function(b){if(kind!=='replace'||books.length)b.name=uniqueName(b.name);books.push(b)});
@@ -1703,6 +1733,7 @@ function wireBackup(){
   $('#impcancel').addEventListener('click',closeImport);
   $('#impadd').addEventListener('click',function(){applyImport('add')});
   $('#impreplace').addEventListener('click',function(){applyImport('replace')});
+  $('#impnew').addEventListener('click',function(){applyImport('new')});
   $('#impdlg').addEventListener('pointerdown',function(e){if(e.target===e.currentTarget)closeImport()});
   $('#txtcopy').addEventListener('click',copyBackup);
   $('#txtimp').addEventListener('click',importTxt);
